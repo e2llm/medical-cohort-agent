@@ -1,0 +1,13 @@
+# Optional Podman route for hosts that provide egress only on the default bridge.
+services:
+  elasticsearch:
+    networks:
+      - provider
+      - default
+networks:
+  provider:
+    external: true
+    name: podman
+  default:
+    driver_opts:
+      metric: "500"

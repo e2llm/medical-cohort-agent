@@ -1,453 +1,150 @@
 # Medical Cohort Agent
 
-An AI agent that builds normalized patient cohorts from heterogeneous medical records — discharge summaries, lab results, visit summaries, and referrals — where **schema variance across facilities** is the core challenge.
+Ask a question across unfamiliar databases, inspect how the agent reconciles their fields, and keep the normalized records for follow-up analysis. Run the demonstration in a disconnected network with local models, or choose a cloud provider for synthetic data.
 
-Built for the [Elasticsearch Agent Builder Hackathon](https://elasticsearch.devpost.com/).
+**The agent decides which fields mean the same thing.** It inspects mappings and samples, proposes translations and conversions, and explains gaps. An [Elastic Workflow](workflow/README.md) validates that plan and applies it consistently to each source record. You can inspect the source, field map, evidence and confidence behind each result.
 
-> **Disclaimer:** This project generates and uses **entirely synthetic data** for demos and research. No real patient information is used or produced. Facility names are fictional. This is not medical software and must not be used for clinical decisions.
+The main example uses fictional Saudi facilities with Arabic and English records. A [fleet maintenance example](examples/maintenance/README.md) applies the same workflow to two depots. The project began at the Elastic Agent Builder hackathon.
 
-## The Problem
+> Use only synthetic data on a dedicated evaluation stack. This demonstration has no clinical validation and must never guide patient care. [Security and limitations](docs/SECURITY.md)
 
-A major HMO in Israel operates hundreds of clinics and hospitals. Patient records are scattered across facilities, each with its own:
-- **Field naming conventions** (`patient_age` vs `גיל` vs `age_group`)
-- **Data types** (age as integer vs string range "30-40")
-- **ID formats** (string with leading zeros vs integer vs float artifact)
-- **Date formats** (`yyyy-MM-dd` vs `dd/MM/yyyy` vs `dd.MM.yy`)
-- **Data sources** (clean digital records vs noisy OCR from scanned documents)
-- **Missing fields** (some facilities track smoking status, some don't)
+## What to show in five minutes
 
-Researchers currently navigate this manually across thousands of records to build patient cohorts for clinical studies.
+1. **Discover.** Ask Medical Cohort Agent to inspect the available sources and propose a field map. Compare exact ages at a hospital with age bands at a clinic and missing smoking data at a lab.
+2. **Introduce an unfamiliar source.** Show [six records from another clinic](examples/discovery/README.md). The agent receives the index name only. Ask how that clinic represents the same concepts.
+3. **Build.** Ask for a new cohort of patients over 60 with type 2 diabetes and current tobacco use. Ask which criteria each source can actually establish.
+4. **Inspect.** Request counts and uncertain matches by facility. Look at the original field names and age bounds. Ask for another breakdown against the saved cohort.
+5. **Change industries.** Find out-of-warranty vehicles with brake wear across English and Spanish service logs.
 
-## The Solution
-
-An Elastic Agent Builder agent that creates **reusable cohort artifacts** — normalized, queryable Elasticsearch indices — from natural language research questions.
-
-Unlike generic NL→query RAG patterns, the agent:
-1. **Plans** structured criteria from the research question (judgment layer)
-2. **Explains** data availability caveats per facility before executing
-3. **Executes** a workflow that normalizes data from all 4 facilities into a single cohort index
-4. **Classifies** each match as **strict** (structured field match) or **probable** (semantic kNN match)
-5. **Enables** follow-up analysis on the cohort index without re-querying raw data
-6. **Persists provenance** per match (source field aliases + evidence snippet) for auditability
-
-The cohort index is the artifact — a researcher can query it, share it, or build on it.
-
-## How It Works
-
-### Step 1: Researcher asks a question
-
-In the Kibana Agent Builder UI (or via API), the researcher types a natural language query:
-
-```
-מצא חולי סוכרת מעל גיל 60 שמעשנים
-(Find diabetic patients over 60 who smoke)
+```mermaid
+flowchart LR
+  Q[Question] --> A[Agent Builder]
+  A <-->|Mappings and samples| S[(Approved source indices)]
+  A -->|Criteria and field bindings| W[Elastic Workflow]
+  S -->|Original records| W
+  W -->|Structured matches| C[(New normalized index)]
+  W -->|Optional similarity candidates| C
+  C -->|Follow-up queries| A
+  G[MedSynth] --> S
+  G -.->|Private labels| E[Offline evaluation]
+  C -.-> E
 ```
 
-### Step 2: Agent plans criteria
+## Run locally
 
-The agent (judgment layer) translates the question into structured criteria and explains caveats **before** executing:
+Use Python 3.11–3.13, Podman with `podman-compose` or Docker Compose, and matching Elasticsearch and Kibana **9.6.0** images. The one-node stack starts a trial on a fresh volume. Continued self-managed use of [Elastic Workflows requires an Enterprise subscription](https://www.elastic.co/docs/explore-analyze/ai-features/agent-builder/agents-and-workflows). Keep your credentials and encryption key with those volumes.
 
-```json
-{
-  "cohort_name": "diabetes_smokers_over_60",
-  "conditions": ["סוכרת סוג 2"],
-  "age_min": 61,
-  "smoking": "true",
-  "search_text": "מצא חולי סוכרת מעל גיל 60 שמעשנים"
-}
-```
+### 1. Stage the application
 
-> "Hadarim doesn't have a smoking field — patients from there will be matched via clinical text only (probable).
-> Shaked stores age as ranges (60-70), not exact values.
-> Ofek is lab-only — no conditions or smoking data."
-
-### Step 3: Workflow executes (two passes)
-
-The `build_cohort` workflow runs automatically:
-
-**Strict pass** — Iterates over agent-provided facility configs (`foreach`) and reindexes patients using a single parameterized Painless script. The agent discovers schemas and builds field maps; the workflow normalizes generically via `params.f_*` (source field names) and `params.t_*` (type hints).
-
-**Semantic kNN pass** — Uses E5 embeddings to find patients whose clinical notes are semantically similar to the research question. This catches what structured matching misses:
-- **OCR artifacts**: `סוכדת` instead of `סוכרת` (diabetes misspelled by OCR)
-- **Synonyms**: "elevated glucose levels" mentioned without the word "diabetes"
-- **Negation**: "not a smoker" vs "smoker" — kNN understands the difference, substring matching doesn't
-
-### Step 4: Cohort is ready
-
-The workflow creates a `cohort_diabetes_smokers_over_60` index with normalized records:
-
-```
-Total: 96 patients
-  Strict: 36  (matched via structured fields)
-  Probable: 60 (matched via semantic similarity of clinical text)
-
-By facility:
-  מרכז רפואי הדרים: 49
-  בית חולים האלון: 24
-  מרפאות שקד: 23
-```
-
-### Step 5: Follow-up analysis
-
-The researcher continues the conversation — the agent queries the cohort index directly:
-
-```
-Researcher: באילו מחלקות טופלו?
-(Which departments were they treated in?)
-```
-
-Agent runs ES|QL on `cohort_diabetes_smokers_over_60` → returns department breakdown.
-
-```
-Researcher: הראה לי את ההתאמות הסבירות - למה הן לא ודאיות?
-(Show me the probable matches — why aren't they certain?)
-```
-
-Agent queries `match_confidence: "probable"` → shows per-patient explanations.
-
-## Architecture
-
-![Medical Cohort Builder Architecture](docs/infographic.png)
-
-### Two-Layer Design
-
-| Layer | Role | How |
-|-------|------|-----|
-| **Agent** (judgment + discovery) | Discovers facility schemas, builds field maps, plans criteria, explains caveats, reports results | LLM + Agent Builder platform tools |
-| **Workflow** (execution) | Normalizes data from any number of facilities via parameterized foreach, runs kNN, creates cohort index | Elastic Workflow YAML — deterministic, no LLM |
-
-The agent discovers schemas (via `list_indices`, `get_index_mapping`, `search`), builds field maps, and passes them as `facilities` JSON to the workflow. The workflow normalizes generically — adding a new facility requires no code changes, only the agent discovering and mapping its schema.
-
-### Production Architecture
-
-In production, this runs air-gapped on a single VM:
-- **LLM**: Ollama + Qwen 3 30B (local inference, no cloud dependency — see [LLM Tool Calling findings](docs/LLM-TOOL-CALLING.md))
-- **Embeddings**: E5-large via Ollama (1024-dim vectors for semantic search)
-- **Stack**: Elasticsearch 9.3 + Kibana (Agent Builder)
-
-The architecture is LLM-agnostic — works with any model that supports OpenAI-compatible tool calling (see [docs/LLM-TOOL-CALLING.md](docs/LLM-TOOL-CALLING.md) for validated models).
-
-## Schema Variance
-
-The same patient appears across facilities with different representations:
-
-| Concept | בית חולים האלון | מרכז רפואי הדרים | מעבדות אופק | מרפאות שקד |
-|---------|----------------|-------------------|-------------|------------|
-| Patient ID | `patient_id: "012345678"` | `מספר_זהות: 12345678` | `patient_id: "012345678"` | `tz: 12345678.0` |
-| Age | `patient_age: 67` | `גיל: 67` | `age: 67` | `age_group: "60-70"` |
-| Date | `2024-03-15` | `15/03/2024` | `15.03.24` | `2024-03` |
-| Smoking | `smoking_status: true` | *(not tracked)* | *(not tracked)* | `smoking: true` |
-| Free text | `clinical_notes` | `סיכום_רפואי` | `notes` | `text` |
-| Department | `department` | `מחלקה` | *(N/A — lab only)* | `yechida` |
-
-The agent discovers these schemas and builds field maps. The workflow normalizes generically using a single parameterized Painless script for the strict pass and nested `foreach` for the kNN pass.
-
-## Cohort Index Schema
-
-After the workflow runs, `cohort_<name>` contains normalized records:
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `patient_id` | keyword | Always string, leading zeros preserved |
-| `patient_name` | text+keyword | |
-| `age` | integer | Midpoint for ranges (Shaked strict pass) |
-| `age_raw` | keyword | Original: "67" or "60-70" |
-| `gender` | keyword | |
-| `conditions` | keyword[] | Strict: array. Probable: concatenated string (Liquid limitation) |
-| `medications` | keyword[] | Same as conditions |
-| `icd10_codes` | keyword[] | Same as conditions |
-| `smoking` | keyword | "true"/"false"/"unknown" |
-| `department` | keyword | |
-| `diagnosis` | text+keyword | |
-| `clinical_notes` | text | Primary field for probable matches |
-| `evidence_snippet` | text | Auto-derived preview of `clinical_notes` (first ~220 chars) |
-| `text_embedding` | dense_vector(1024) | E5 embedding (strict pass only) |
-| `source_facility` | keyword | Hebrew facility name |
-| `source_index` | keyword | Original ES index |
-| `match_confidence` | keyword | "strict" or "probable" |
-| `match_explanation` | text | Human-readable caveats |
-| `knn_score` | float | kNN similarity score (probable matches only) |
-| `source_field_map` | object | Per-doc source field aliases used for normalization |
-
-## Setup
-
-### Prerequisites
-- Podman (or Docker) with compose
-- Python 3.11+
-- **LLM** — one of:
-  - **Cloud AI (easiest):** OpenAI API key — set `OPENAI_API_KEY` in `.env`, or use Elastic EIS configured directly from Kibana
-  - **Local Ollama (air-gapped):** Requires GPU and a model with tool calling support (see [docs/LLM-TOOL-CALLING.md](docs/LLM-TOOL-CALLING.md))
-
-Ollama for E5 embeddings runs inside a container (part of `docker-compose.yml`) — no system install needed. The E5 model runs on CPU, no GPU required.
-
-### Quickstart
+Start on a connected staging machine. The Python package [MedSynth](https://pypi.org/project/e2llm-medsynth/) supplies the source schemas and the optional data generator.
 
 ```bash
-cp .env.example .env
-# Edit .env:
-#   - Set ELASTIC_PASSWORD and KIBANA_PASSWORD
-#   - Set OPENAI_API_KEY for cloud AI (or use Elastic EIS from Kibana)  (or uncomment OLLAMA_LLM_URL/OLLAMA_LLM_MODEL for local LLM)
-#   - Embedding defaults work out of the box (Ollama E5 runs in a container)
+git clone https://github.com/e2llm/medical-cohort-agent.git
+cd medical-cohort-agent
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt e2llm-medsynth==0.2.0
+podman pull docker.elastic.co/elasticsearch/elasticsearch:9.6.0
+podman pull docker.elastic.co/kibana/kibana:9.6.0
+python3 scripts/init_env.py
+```
 
+Use `docker pull` with Docker. For a disconnected destination, follow [offline staging](docs/OFFLINE.md). Setup never installs packages or pulls Elastic images.
+
+`init_env.py` creates an owner-only `.env` with random passwords and a Kibana encryption key. It refuses to overwrite an existing file. If you have an old checkout, follow the [migration notes](docs/UPGRADE.md) before starting it.
+
+### 2. Choose model routing
+
+| Mode | Settings in `.env` | Network boundary |
+|---|---|---|
+| Offline, default | `INFERENCE_MODE=offline` and local chat and embedding URLs and models | Internal container network with the supplied overlay and local model container |
+| Private LAN | Offline with `OFFLINE_ALLOW_LAN=true` and private model addresses | Standard networking. Enforce isolation at the host or network boundary |
+| Cloud | `INFERENCE_MODE=cloud` and `OPENAI_API_KEY` | The provider receives model inputs including samples, notes, questions and tool results |
+
+**For a first cloud demo**, set `INFERENCE_MODE=cloud` and supply `OPENAI_API_KEY` in `.env`. The default chat model is GPT-6.1 Terra. **For a disconnected demo**, leave the offline default and start your staged model server before the next step. You need a chat model with streaming tool calls even if you skip embeddings.
+
+The [model guide](docs/LLM-TOOL-CALLING.md) covers joining a model server to the internal network, streaming tool calls, embedding dimensions and endpoint configuration. Model URLs must be reachable from Elasticsearch. Synthetic data generation can run entirely without inference.
+
+### 3. Start the demo
+
+```bash
 bash scripts/demo_setup.sh
 ```
 
-This starts ES + Kibana + Ollama (all via podman), pulls the E5 model, loads sample data with embeddings, and sets up the agent. Ollama runs inside a container — no system install needed. E5 runs on CPU (takes a few minutes first time).
+Setup starts the services, configures the Kibana system user, creates inference endpoints, loads the selected files and provisions the workflow, tool and agent. For rootful Podman on an internal network, open the printed private Kibana address from the Podman host. The standard loopback address is `http://localhost:5601`.
 
-<details>
-<summary>Override options</summary>
+### 4. Try a six-record mystery clinic
 
-```bash
-# Skip embeddings (strict pass only — no semantic kNN matching, no Ollama needed)
-bash scripts/demo_setup.sh --no-embed
-
-# Regenerate synthetic data instead of using pre-shipped samples
-pip install e2llm-medsynth
-e2llm-medsynth --verbose --output-dir sample_data
-bash scripts/demo_setup.sh
-```
-
-</details>
-
-### Manual Setup
-
-<details>
-<summary>Step-by-step (if not using the quickstart script)</summary>
-
-#### 1. Start the Stack
+Use the setup account for these commands. They add a clinic with previously unknown fields and grant a fresh presenter account access to just that clinic. Pick a password of at least 12 characters. If you used `--no-embed`, keep that flag on the `agent/setup.py` command.
 
 ```bash
-cp .env.example .env
-# Edit .env — see comments inside for options
-
-podman-compose up -d
-# Wait for ES + Kibana + Ollama to be healthy (~30s)
+python3 -m scripts.examples discovery
+python3 agent/setup.py --locale ar_SA --include-source medical_dunes_encounter
+python3 scripts/demo_role.py --username dunes-demo --source-index medical_dunes_encounter
+python3 -m scripts.discover --username dunes-demo
 ```
 
-#### 2. Set Kibana System Password
+Expect **one strict match and one uncertain age band**. This check calls the chat model, checks that it inspected the mappings and sampled records, and verifies the two stored matches. See the [answer key](examples/discovery/README.md). For open-ended conversation run `python3 -m scripts.chat --username dunes-demo`. Try these two messages in sequence.
 
-Required after every fresh volume:
+> Inspect only medical_dunes_encounter. Show me the field map, then build demo01 for current smokers over 60 with the exact diagnosis DM2. Use structured evidence only. Omit identifiers.
+
+> Explain why one age is uncertain. Use the saved cohort.
+
+To explore the full Saudi corpus, [create a separate presenter account](docs/DEMO-ROLE.md) after loading all sources. Ask for patients aged 41 or older with code E11 across the ten Saudi indices. The structured baseline finds ten records for five people.
+
+You can also use **Agent Builder → Medical Cohort Agent** in Kibana and select the configured chat model. For Terra, the terminal client automatically sends `reasoning_level=none` for tool calls. Use the terminal if the UI doesn't expose that option. Each build needs a new name. Type `/new` to start another conversation or `/quit` to exit.
+
+### Setup options
+
+| Option | Effect |
+|---|---|
+| `--no-embed` | Skip embedding requests and disable semantic retrieval. Structured age overlaps can still be uncertain |
+| `--locale es_MX` | Load Mexican sources and update the agent and workflow scope |
+| `--data-dir DIR` | Load registered source names from another directory for this locale |
+| `--include-source medical_dunes_encounter` | Allow discovery of an existing additional index without changing its contents |
+| `--skip-compose` | Provision a running stack using configured addresses |
+| `--replace-source` | **Delete and rebuild** the concrete registered source indices represented by the selected input files |
+
+A repeat setup reuses unchanged, complete sources with matching counts. A changed dataset requires explicit replacement or a fresh stack. Setup updates the same medical agent and workflow in the selected space. Use separate projects for independent demos.
+
+## Interpreting the result
+
+`cohort_<name>` contains one row per matched **source document**. One person may have several rows or appear in multiple confidence groups. The distinct-patient aggregation is an estimate and assumes identifiers share a namespace across sources.
+
+- **Strict** means all requested structured predicates held on that document. Unknown values cannot satisfy a required filter.
+- **Probable, structured** covers partial age-band overlap or a source assigned limited confidence.
+- **Probable, semantic** means a note was retrieved for review. One search selects up to 12 neighbors across the chosen sources. Contradictory age, gender or smoking evidence excludes the candidate. Similarity alone cannot establish a diagnosis, medication, or negation.
+
+Each build creates a new index. Reusing a name fails safely. Follow-up analysis can use ES|QL on the saved index, for example with a suffix of `demo01`.
+
+```esql
+FROM cohort_demo01
+| STATS records = COUNT(*), people = COUNT_DISTINCT(patient_id) BY source_facility, match_confidence
+| SORT records DESC
+```
+
+Inspect `source_field_map`, `source_doc_id`, `source_index`, `evidence_snippet`, `match_method` and `match_explanation`. Check the workflow's semantic status before interpreting zero candidates. A failed build may leave an incomplete index. [Workflow contract](workflow/README.md)
+
+## Data and evaluation
+
+| Locale | Bundled demonstration |
+|---|---|
+| `ar_SA` | 50 synthetic patients, 188 documents, Arabic and English |
+| `es_MX` | 50 synthetic patients, 203 documents, Spanish with varied writing styles |
+| `he_IL` | The original 500-patient, 2,053-document regression corpus in the root of `sample_data/` |
+| `ar_EG`, `es_ES`, `es_AR` | Supplied by the MedSynth package |
+
+The agent has no cached facility mappings. The indexer uses MedSynth's schemas to create the indices and embed the correct text fields. A separate [evaluation command](docs/EVALUATION.md) uses known bindings to isolate workflow behavior or scores a cohort built by the live agent. Private labels stay outside Elasticsearch.
 
 ```bash
-source .env
-curl -s -u elastic:${ELASTIC_PASSWORD} -X POST \
-  "http://localhost:9200/_security/user/kibana_system/_password" \
-  -H 'Content-Type: application/json' \
-  -d "{\"password\": \"${KIBANA_PASSWORD}\"}"
+python3 scripts/metrics.py
+python3 scripts/metrics.py --locale es_MX
+python3 -m pip install -r requirements-dev.txt
+python3 -m pytest -q
 ```
 
-#### 3. Pull E5 Model + Create Inference Endpoint
-
-The E5 model runs inside the Ollama container (started in step 1). Pull it, then create the inference endpoint that the workflow uses for kNN search:
-
-```bash
-source .env
-
-# Pull E5 into the Ollama container (downloads ~2GB, runs on CPU)
-curl -s "${OLLAMA_HOST_URL:-http://localhost:11434}/api/pull" \
-  -d '{"name": "'${EMBED_MODEL:-qllama/multilingual-e5-large}'"}'
-
-# Create inference endpoint (ES → Ollama, container-to-container)
-curl -s -u elastic:${ELASTIC_PASSWORD} -X PUT \
-  "http://localhost:9200/_inference/text_embedding/e5_embedder" \
-  -H 'Content-Type: application/json' -d '{
-  "service": "openai",
-  "service_settings": {
-    "api_key": "not-needed",
-    "url": "'${OLLAMA_URL}'/v1/embeddings",
-    "model_id": "'${EMBED_MODEL}'",
-    "dimensions": 1024
-  }
-}'
-```
-
-#### 4. Load Data
-
-```bash
-pip install -r requirements.txt
-python elasticsearch/generate_templates.py
-python elasticsearch/bulk_index.py --data-dir sample_data --recreate --embed
-```
-
-The `--embed` flag generates E5 embeddings for each document's clinical text via Ollama (runs on CPU, no GPU needed). This populates the `text_embedding` field used by the kNN pass.
-
-Without embeddings (strict pass only — kNN semantic matching won't work):
-```bash
-python elasticsearch/bulk_index.py --data-dir sample_data --recreate
-```
-
-#### 5. Set Up the Agent
-
-```bash
-python agent/setup.py
-```
-
-This creates an OpenAI LLM connector (using `OPENAI_API_KEY` from `.env`), imports the workflow, registers the workflow tool, and creates the agent. For local Ollama as LLM, create the connector manually in Kibana — see [docs/LLM-TOOL-CALLING.md](docs/LLM-TOOL-CALLING.md) for connector setup and model selection.
-
-Enable workflows in Kibana: **Stack Management** → **Advanced Settings** → `workflows:ui:enabled` → ON.
-
-</details>
-
-### Use the Agent
-
-**Kibana UI:** `http://localhost:5601` → Agent Builder → "Medical Cohort Agent" → select your LLM connector → type your research question.
-
-**API:**
-```bash
-source .env
-CONNECTOR_ID=$(curl -s -u elastic:${ELASTIC_PASSWORD} \
-  http://localhost:5601/api/actions/connectors \
-  -H 'kbn-xsrf: true' -H 'elastic-api-version: 2023-10-31' | \
-  python3 -c "import sys,json; print([c['id'] for c in json.load(sys.stdin) if c.get('connector_type_id')=='.gen-ai'][0])")
-
-curl -s -u elastic:${ELASTIC_PASSWORD} -X POST \
-  http://localhost:5601/api/agent_builder/converse \
-  -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
-  -d "{\"agent_id\":\"medical-data-agent\",\"connector_id\":\"${CONNECTOR_ID}\",\"input\":\"מצא חולי סוכרת מעל גיל 60 שמעשנים\"}"
-```
-
-The response includes `conversation_id` — pass it back in subsequent requests to continue the conversation (follow-up queries on the same cohort).
-
-## Data Quality Challenges
-
-The synthetic data includes realistic noise patterns:
-
-- **~6% garbage records**: age=0, empty required fields, over-generic locations
-- **~18% contradictions**: structured field says one thing, clinical text says another
-- **OCR artifacts** (OCR-sourced facilities): Hebrew character confusion (ר↔ד, ה↔ח, ב↔כ), merged words (`קוצרנשימה`), split words (`אשפ וז`)
-- **OCR field distortions**: `השמנת יתר` → `חשמנת יתר`, `אנדוקרינולוגיה` → `אנדוקרינולוניה`
-- **Type variance**: same concept stored as different types across facilities
-
-The kNN semantic pass is specifically designed to handle OCR artifacts — E5 embeddings are robust to character-level noise that breaks exact matching.
-
-Reproducible "mess metrics" from the sample corpus:
-```bash
-python3 scripts/metrics.py --data-dir sample_data
-```
-
-## Generate Your Own Data
-
-> The default setup uses pre-shipped sample data in `sample_data/`. Only use this section if you want to regenerate from scratch.
-
-The synthetic data generator is a separate package: [e2llm-medsynth](https://pypi.org/project/e2llm-medsynth/).
-
-```bash
-pip install e2llm-medsynth
-
-# Structured data only (no LLM needed)
-e2llm-medsynth --verbose --skip-freetext --num-patients 500 --output-dir sample_data
-
-# With free text via cloud AI
-LLM_API_KEY=sk-... e2llm-medsynth --api-base https://api.openai.com/v1 --model gpt-4o \
-  --verbose --output-dir sample_data
-
-# With free text via local Ollama (requires GPU)
-ollama pull ${OLLAMA_LLM_MODEL:-qwen3:30b}
-e2llm-medsynth --verbose --output-dir sample_data
-
-# Then re-index
-python elasticsearch/generate_templates.py
-python elasticsearch/bulk_index.py --data-dir sample_data --recreate --embed
-```
-
-e2llm-medsynth supports 6 locales (he_IL, ar_SA, ar_EG, es_ES, es_MX, es_AR) — this project uses `he_IL`.
-
-## API Reference
-
-### Converse (chat with agent)
-
-```
-POST /api/agent_builder/converse
-Headers: kbn-xsrf: true, Content-Type: application/json
-Auth: Basic (elastic user)
-
-Body:
-{
-  "agent_id": "medical-data-agent",
-  "connector_id": "<connector-id>",
-  "input": "your question in Hebrew or English",
-  "conversation_id": "<optional, to continue a conversation>"
-}
-
-Response:
-{
-  "conversation_id": "...",
-  "steps": [...],
-  "response": { "message": "..." },
-  "model_usage": { "input_tokens": ..., "output_tokens": ..., "llm_calls": ... }
-}
-```
-
-### List agents / tools
-
-```
-GET /api/agent_builder/agents
-GET /api/agent_builder/tools
-Headers: kbn-xsrf: true
-```
-
-## Server Migration
-
-Named volumes make the stack portable:
-
-```bash
-# Export
-podman-compose down
-podman volume export hackaton-es-data > hackaton-es-data.tar
-podman volume export hackaton-kibana-data > hackaton-kibana-data.tar
-podman volume export hackaton-ollama-data > hackaton-ollama-data.tar
-
-# Import on new server
-podman volume create hackaton-es-data && podman volume import hackaton-es-data < hackaton-es-data.tar
-podman volume create hackaton-kibana-data && podman volume import hackaton-kibana-data < hackaton-kibana-data.tar
-podman volume create hackaton-ollama-data && podman volume import hackaton-ollama-data < hackaton-ollama-data.tar
-podman-compose up -d
-```
-
-## Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| ES won't start | Check `ES_JAVA_OPTS` — need at least 1g |
-| Kibana 503 | `kibana_system` password not set — run step 2 |
-| Connectors API 500 | Missing `xpack.encryptedSavedObjects.encryptionKey` in `kibana.yml` |
-| Workflows page not visible | Advanced Settings → `workflows:ui:enabled` → ON |
-| Workflow import 404 | `x-elastic-internal-origin: Kibana` header required |
-| Cohort index empty | Check source indices have data; check criteria aren't too restrictive |
-| 0 probable matches | Embeddings missing — reindex with `--embed`; check Ollama and `e5_embedder` endpoint |
-| Agent not visible | Ensure trial license: `GET /_license` |
-| Embedding timeout | Ollama container not ready — check `podman logs hackaton-ollama`; verify E5 model pulled (`curl localhost:11434/api/tags`) |
-
-### Key Gotchas
-
-- `xpack.encryptedSavedObjects.encryptionKey` **must** be in `kibana.yml` (env var with dots doesn't work in Kibana 9.3)
-- Workflow API (`POST /api/workflows`) requires `x-elastic-internal-origin: Kibana` header — internal API
-- Agent Builder API needs `id` + `configuration.tools` in the body (not path params)
-- The `elastic-api-version: 2023-10-31` header is needed for connectors but not converse
-- **ES|QL multi-field chart breakdown is broken in Kibana 9.3** ([#236682](https://github.com/elastic/kibana/issues/236682), fixed in 9.4). `STATS ... BY field1, field2` produces mangled charts because Lens can only split on a single accessor. Workaround: `EVAL breakdown = CONCAT(field1, " — ", field2) | STATS count = COUNT(*) BY breakdown`
-
-## Project Structure
-
-```
-├── docker-compose.yml           # ES 9.3 + Kibana + Ollama (E5 embeddings)
-├── kibana.yml                   # Kibana config (encryption key)
-├── .env.example                 # Configuration
-├── workflow/
-│   ├── build_cohort.yaml        # Elastic Workflow (7 steps, generic foreach)
-│   └── README.md                # Workflow details
-├── elasticsearch/
-│   ├── index_templates/         # Generated ES mappings (with dense_vector)
-│   ├── generate_templates.py    # Template generator (uses e2llm-medsynth)
-│   └── bulk_index.py            # NDJSON → ES loader (with --embed)
-├── agent/
-│   ├── agent_config.json        # Agent instructions + normalized schema + DISCOVER phase
-│   └── setup.py                 # Kibana API setup (connector + agent + tools)
-├── scripts/
-│   ├── demo_setup.sh            # One-command demo setup (stack + data + agent)
-│   └── metrics.py               # Reproducible "mess metrics" from sample corpus
-└── sample_data/                 # Pre-generated NDJSON (500 patients, 2053 docs, 10 indices)
-```
+The opt-in [Podman integration test](docs/OFFLINE.md#disconnected-integration-test) provisions a disposable stack. See [maintenance and migration](docs/UPGRADE.md) for releases and dependency checks.
 
 ## License
 
-MIT
+[MIT](LICENSE)

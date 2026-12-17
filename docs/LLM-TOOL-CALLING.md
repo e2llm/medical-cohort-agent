@@ -1,88 +1,80 @@
-# On-Prem LLM Deployment for Elastic Agent Builder
+# Model setup for Elastic Agent Builder 9.6
 
-## How to run it on-prem
+The demo uses an Elasticsearch `chat_completion` inference endpoint for Agent Builder and, when enabled, a `text_embedding` endpoint for source indexing and semantic lookup. The chat model server must accept OpenAI-format `tools` and stream structured `tool_calls`. With multilingual data, test model behavior in the source locale even when presenting the demo in English. [Agent Builder model configuration](https://www.elastic.co/docs/explore-analyze/ai-features/agent-builder/models) · [OpenAI-compatible model endpoints](https://www.elastic.co/docs/solutions/search/semantic-search/using-openai-compatible-models)
 
-Agent Builder requires an LLM that supports **OpenAI-compatible tool calling** — the model must accept a `tools` array in the request and return structured `tool_calls` in the response. This is the standard OpenAI function calling protocol.
+## Offline with a local model server
 
-### Recommended models (Ollama)
+Before moving into the offline environment, stage the Elasticsearch and Kibana 9.6.0 images, the project and its Python dependencies (including MedSynth), the model server and model weights, and the synthetic data you intend to use. MedSynth includes packaged samples. The demo uses the repository's Arabic `ar_SA` sample by default. Setup uses the artifacts already present on the machine.
 
-| Model | VRAM (Q4) | Tool quality | Notes |
-|-------|-----------|-------------|-------|
-| **Qwen 3 30B** | ~20GB | Excellent | Best balance of size, quality, and tool reliability |
-| **GPT-OSS 20B** | ~12GB | Good | [Validated with Agent Builder by Elastic](https://www.elastic.co/search-labs/blog/build-an-ai-agent-hr-elastic-agent-builder-gpt-oss) |
-| **Qwen 2.5 32B** | ~20GB | Very good | Proven, mature |
-| **Qwen 3 8B** | ~6GB | Good | Fits on consumer GPU |
-| **Mistral Nemo 12B** | ~8GB | Decent | Lightest viable option |
-| **Llama 3.1/3.3 70B** | ~40GB | Good | Needs 2x GPU |
-| **Kimi K2** | ~500GB+ | Best agentic | Multi-GPU; strongest tool orchestration if hardware allows |
+Start the model server with local weights and an OpenAI-compatible listener. For example, with Ollama, start it after staging the chat and embedding models. With vLLM, use the tool-call parser and chat template for the selected checkpoint, and enable automatic tool choice. [Ollama tool calling](https://docs.ollama.com/capabilities/tool-calling) · [vLLM tool calling](https://docs.vllm.ai/en/latest/features/tool_calling/) · [Elastic's air-gapped vLLM guide](https://www.elastic.co/docs/explore-analyze/ai-features/llm-guides/connect-to-vLLM)
 
-### Connector setup
+Set these in `.env`. Use a model server address reachable **from the Elasticsearch container** on the offline network. An address inside the Elasticsearch container such as `localhost` works only if the model listener runs in that same network namespace.
 
-1. Kibana → Stack Management → Connectors → Create → OpenAI
-2. Provider: **"Other (OpenAI Compatible Service)"**
-3. URL: `http://ollama:11434/v1/chat/completions` (or your host URL)
-4. Default model: `qwen3:30b` (or your chosen model)
-5. API key: any non-empty string (Ollama ignores it)
-6. **"Enable native function calling": ON** (required)
-
-### Alternative: vLLM
-
-vLLM offers finer control over tool calling via explicit parser and template flags. This enables models that Ollama doesn't support for tools (including Llama 4), but requires more ops overhead.
-
-| Model | `--tool-call-parser` |
-|-------|---------------------|
-| Qwen 2.5/3 | `qwen3_xml` |
-| Llama 3.1/3.3 | `llama3_json` |
-| Llama 4 | `llama4_pythonic` |
-| Kimi K2 | `kimi_k2` |
-| DeepSeek V3/R1 | `deepseek_v3` |
-| Mistral | `mistral` |
-
-Example (Llama 4 Maverick via vLLM — requires 8x H100 80GB):
-
-```bash
-vllm serve meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8 \
-  --enable-auto-tool-choice \
-  --tool-call-parser llama4_pythonic \
-  --chat-template examples/tool_chat_template_llama4_pythonic.jinja \
-  --tensor-parallel-size 8
+```dotenv
+INFERENCE_MODE=offline
+LOCAL_CHAT_API_BASE=http://model-server:11434/v1
+LOCAL_CHAT_MODEL=qwen3:30b
+LOCAL_EMBED_API_BASE=http://model-server:11434/v1
+LOCAL_EMBED_MODEL=qllama/multilingual-e5-large
+EMBED_DIMS=1024
 ```
 
-## Model selection: what we learned
+If your server requires authentication, set `LOCAL_CHAT_API_KEY` and `LOCAL_EMBED_API_KEY`. For an unauthenticated server, setup uses the placeholder `ignored` because the Elasticsearch OpenAI service requires a nonempty key. The embedding listener must accept arrays of strings and return the configured number of numeric dimensions for each input. Choose a model that supports the source languages. For example, a 1024-dimensional multilingual embedding model can be served alongside the chat model or on a separate local listener. [Create an OpenAI inference endpoint](https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-openai)
 
-### The requirement
-
-Agent Builder sends tool definitions using the OpenAI `tools` parameter and expects the model to respond with structured `tool_calls`. This is controlled by the **"Enable native function calling"** toggle on the connector — Agent Builder requires it to be ON.
-
-There is a "simulated" fallback in Kibana (system-prompt injection with text markers), but it only works for the Observability AI Assistant, not Agent Builder.
-
-### Not all "OpenAI-compatible" models support tools
-
-We initially designed around **Ollama + Llama 4 Maverick**. The reasoning was straightforward: Llama 4 is Meta's latest, Ollama makes it easy to serve, and Elastic's OpenAI-compatible connector should handle the rest.
-
-In practice, the model responded with generic chat answers and completely ignored all registered tools. The fix: serve Llama 4 via vLLM instead (see [Alternative: vLLM](#alternative-vllm) above), or choose a model with native Ollama tool support. The root cause:
-
-**Ollama decides tool calling support per model via baked-in chat templates.** Models with a validated template get a "tools" tag in the [Ollama library](https://ollama.com/search?c=tools); models without one silently drop the `tools` parameter from API requests. The model never sees the tools.
-
-Llama 4 (Scout and Maverick) has **no "tools" tag** in Ollama. Neither does DeepSeek R1. There is no user-configurable workaround — Ollama doesn't expose custom chat template options.
-
-### How to verify a model before deploying
-
-1. Check for the **"tools" tag** on the model's [Ollama library page](https://ollama.com/search?c=tools)
-2. If using vLLM, confirm a matching `--tool-call-parser` exists in the [vLLM tool calling docs](https://docs.vllm.ai/en/latest/features/tool_calling/)
-3. Test directly against the model endpoint before connecting to Agent Builder:
+Offline setup uses an internal Compose network. Start Elasticsearch first to create the network, then join it with your pre-staged model container. This example uses the project name `cohortdemo`, an Ollama image tagged `cohort-ollama:offline`, and a directory with Ollama's pre-staged model files.
 
 ```bash
-curl http://YOUR_LLM:11434/v1/chat/completions \
-  -H "Content-Type: application/json" \
+export COMPOSE_PROJECT_NAME=cohortdemo
+podman-compose -f docker-compose.yml -f compose.offline.yml up -d elasticsearch
+podman run --detach --pull=never --name cohort-model-server \
+  --network "${COMPOSE_PROJECT_NAME}_default" --network-alias model-server \
+  -e OLLAMA_HOST=0.0.0.0:11434 \
+  -v /path/to/staged-ollama:/root/.ollama:Z \
+  cohort-ollama:offline
+```
+
+With rootful Podman, use the private Kibana address printed by setup to open the UI on the Podman host. Setup discovers both container IPs and records them in `.private/<project>/stack.env`. The demo scripts read that file automatically. A container replacement can change the addresses. Re-run setup after replacing a container.
+
+If your local model server is on a separate private LAN host, set `OFFLINE_ALLOW_LAN=true` and put its private address in the model base URLs. This uses the standard Compose network and keeps the model configuration in offline mode. For rootless Podman, use the same setting on a disconnected host or private demo network. Use a fresh Compose project name when changing between standard and internal network configurations.
+
+Run `bash scripts/demo_setup.sh`. Use `--skip-compose` when Elasticsearch and Kibana are already running. Use `--no-embed` to index the data without vectors and run only structured matching. Strict-only setup requires the chat settings and skips the embedding endpoint.
+
+To discover an additional source you have already indexed, repeat `--include-source` with each exact index name, such as `--include-source medical_dunes_encounter`. Setup checks the index exists before adding it to discovery and the workflow's allowed source list.
+
+## Cloud with OpenAI
+
+Set `INFERENCE_MODE=cloud` explicitly and set `OPENAI_API_KEY`. The defaults are `OPENAI_MODEL=gpt-6.1-terra`, `EMBED_MODEL=text-embedding-3-small`, and `EMBED_DIMS=1024`. Set `OPENAI_CHAT_API_BASE` to override the chat base URL and `OPENAI_API_BASE` to override the embedding base URL. Both default to `https://api.openai.com/v1`. Only the official HTTPS OpenAI origin receives the OpenAI key. Custom bases require a separate CLOUD_CHAT_API_KEY or CLOUD_EMBED_API_KEY for the respective provider. Use trusted HTTPS endpoints. Elasticsearch sends each provider its credentials and inference inputs.
+
+Run `bash scripts/demo_setup.sh`. The default chat inference IDs are `cohort-chat` for cloud and `cohort-chat-local` for offline. In Kibana, open **Agent Builder**, select **Medical Cohort Agent**, and choose the corresponding chat model. When invoking the Converse API, set `inference_id` to the chat ID. Set `CHAT_INFERENCE_ID` or `EMBED_INFERENCE_ID` to create a differently named endpoint when changing its provider URL, model or dimensions. To change vector dimensions for data already indexed, re-run setup with the source files and `--replace-source`. [Converse API](https://www.elastic.co/docs/api/kibana/operation/operation-post-agent-builder-converse)
+
+### Terra and tool calls
+
+For the direct OpenAI integration use `python3 -m scripts.chat --username cohort-demo` or the [Dunes discovery check](../examples/discovery/README.md). Both send `reasoning_level: "none"` with `inference_id` when the cloud model is `gpt-6.1-terra` or `gpt-6-sol`. We verified this setting through Kibana 9.6.0 and the OpenAI endpoint with Terra. Without it, the provider rejected tool requests. When using the Kibana UI select None for reasoning if available. If the control is missing, use the terminal client. A successful endpoint creation alone does not test tools.
+
+The demo uses [Elastic's Converse API](https://www.elastic.co/docs/explore-analyze/ai-features/agent-builder/models) with OpenAI Chat Completions. Other GPT-6 models may require the Responses API for tools. Check [OpenAI's model guidance](https://developers.openai.com/api/docs/guides/latest-model) before substituting a different ID. For a custom gateway, confirm that it forwards the reasoning setting correctly.
+
+### Podman hosts with restricted outbound routing
+
+If the host can reach OpenAI but the project's own Compose bridge cannot, check whether your network policy allows provider access through Podman's default bridge. With `INFERENCE_MODE=cloud`, set `PODMAN_CLOUD_BRIDGE=true` on an approved, trusted host before starting a **fresh** project. Setup adds [the optional overlay](../compose.podman-cloud.yml) and gives Elasticsearch a second network attachment to `podman`. Kibana stays on the project network. This option leaves host routing and firewall settings alone. Other containers on the shared bridge can reach the authenticated Elasticsearch service. Use only trusted peers and synthetic data. Do not use this configuration to enforce isolation.
+
+For manual lifecycle commands include both files, for example `podman-compose -f docker-compose.yml -f compose.podman-cloud.yml stop` with the original project name. In offline mode setup ignores the cloud bridge option.
+
+## Check streaming tool calls
+
+Run this against a pre-staged local chat listener. Adjust the hostname, model name, and Authorization header for the server.
+
+```bash
+curl --no-buffer http://model-server:11434/v1/chat/completions \
+  -H 'Content-Type: application/json' \
   -d '{
     "model": "qwen3:30b",
-    "messages": [{"role": "user", "content": "List all medical indices"}],
+    "stream": true,
+    "messages": [{"role": "user", "content": "Use the list_indices tool to list the available medical indices."}],
     "tools": [{
       "type": "function",
       "function": {
         "name": "list_indices",
-        "description": "List available medical data indices",
+        "description": "List available medical indices",
         "parameters": {"type": "object", "properties": {}}
       }
     }],
@@ -90,13 +82,4 @@ curl http://YOUR_LLM:11434/v1/chat/completions \
   }'
 ```
 
-If the response contains `"tool_calls"` — the model is ready. If it returns plain text — it won't work with Agent Builder.
-
-## References
-
-- [Ollama: Models with tool support](https://ollama.com/search?c=tools)
-- [Ollama: Tool Calling docs](https://docs.ollama.com/capabilities/tool-calling)
-- [vLLM: Tool Calling](https://docs.vllm.ai/en/latest/features/tool_calling/)
-- [Elastic: Model configuration in Agent Builder](https://www.elastic.co/docs/explore-analyze/ai-features/agent-builder/models)
-- [Elastic: Connect to vLLM (air-gapped)](https://www.elastic.co/docs/explore-analyze/ai-features/llm-guides/connect-to-vLLM)
-- [Elastic Blog: Agent Builder with GPT-OSS](https://www.elastic.co/search-labs/blog/build-an-ai-agent-hr-elastic-agent-builder-gpt-oss)
+Look for `delta.tool_calls` with the requested function name and JSON arguments in the streamed events. Free-form text alone shows that the chat listener responds, while the tool call confirms that the model and server emit the data Agent Builder needs. If the call works on the model host but fails through Elastic, verify access to the model listener from the Elasticsearch network and check the registered inference endpoint.

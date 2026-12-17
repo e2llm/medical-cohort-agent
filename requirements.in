@@ -1,0 +1,7 @@
+# Runtime for the two demos and the optional MedSynth LLM adapter.
+# Install e2llm-medsynth==0.2.0 alongside this lock or use a local development checkout.
+elasticsearch>=9.6,<9.7
+requests>=2.32,<3
+python-dotenv>=1.2,<2
+PyYAML>=6.0.3,<7
+openai>=2.21,<3

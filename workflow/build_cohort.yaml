@@ -1,603 +1,727 @@
-# =============================================================================
-# Workflow: Build Patient Cohort
-# Category: search / medical
-#
-# Creates a normalized patient cohort index by reindexing matching patients
-# from heterogeneous medical facilities. The agent discovers facility schemas,
-# builds field maps, and passes them as the `facilities` input. A single
-# parameterized Painless script handles all type conversions and field mapping.
-#
-# Strict pass: foreach facility → reindex with Painless normalization
-# kNN pass:    foreach facility → kNN search → foreach hit → index normalized
-# =============================================================================
-
 name: Build Patient Cohort
 description: >
-  Creates a normalized patient cohort index from multi-facility medical records.
-  The agent provides facility field maps; the workflow normalizes generically
-  via parameterized Painless, then runs a semantic kNN pass for probable matches.
+  Builds a normalized patient cohort from discovered facility field maps.
+  Evaluates structured criteria and optionally retrieves semantic candidates for review.
 enabled: true
-tags:
-  - medical
-  - cohort
-  - search
+tags: [medical, cohort, search]
 
-# ---------------------------------------------------------------------------
-# TRIGGERS
-# ---------------------------------------------------------------------------
 triggers:
   - type: manual
 
-# ---------------------------------------------------------------------------
-# INPUTS
-# ---------------------------------------------------------------------------
 inputs:
   - name: cohort_name
     type: string
     required: true
-    description: "Cohort index name suffix (e.g. diabetic_smokers_60plus)"
+    description: A fresh lowercase suffix for the new cohort index, using letters, digits, and underscores.
   - name: conditions
     type: string
     required: false
-    description: "JSON array of condition names in Hebrew (e.g. [\"סוכרת סוג 2\"])"
+    description: JSON array of condition alternatives or JSON array of alternative groups that must all match.
   - name: age_min
     type: string
     required: false
-    description: "Minimum patient age (inclusive)"
+    description: Minimum age, inclusive. Omit to leave unbounded.
   - name: age_max
     type: string
     required: false
-    description: "Maximum patient age (inclusive)"
+    description: Maximum age, inclusive. Omit to leave unbounded.
   - name: gender
     type: string
     required: false
-    description: "Gender filter — male or female"
+    description: Canonical gender filter, male or female.
   - name: smoking
     type: string
     required: false
-    description: "Smoking status — true or false"
+    description: Canonical smoking filter, true or false.
   - name: medications
     type: string
     required: false
-    description: "JSON array of medication names in Hebrew"
+    description: JSON array of medication alternatives or JSON array of alternative groups that must all match.
   - name: icd10
     type: string
     required: false
-    description: "JSON array of ICD-10 codes"
+    description: JSON array of exact ICD-10 code alternatives or an array of alternative groups that must all match.
   - name: search_text
     type: string
     required: false
-    description: "Natural language research question for semantic kNN matching via E5 embeddings"
+    description: Research question in its original language. Omit to skip semantic retrieval.
   - name: facilities
     type: string
     required: true
     description: >
-      JSON array of facility configs with flat field maps. Each element:
-      { "index_pattern": "medical_alon_*", "display_name": "בית חולים האלון",
-        "confidence": "strict", "caveats": "",
-        "f_patient_id": "patient_id", "t_patient_id": "keyword",
-        "f_age": "patient_age", "t_age": "integer",
-        "f_gender": "gender", "f_smoking": "smoking_status", "t_smoking": "boolean",
-        "f_conditions": "conditions", "f_medications": "medications",
-        "f_icd10": "icd10_code", "f_notes": "clinical_notes",
-        "f_name": "patient_name", "f_department": "department",
-        "f_diagnosis": "primary_diagnosis", "f_date": "document_date" }
-      Empty string for f_* = field not available. t_patient_id: keyword|long|float.
-      t_age: integer|keyword_range. t_smoking: boolean or empty.
+      JSON array of observed facility configurations, each with index_pattern and display_name.
+      Provide f_* source field names, optional type hints, patient_id_width, value aliases, and caveats.
+      Empty or omitted field names mean unavailable.
   - name: knn_facilities
     type: string
     required: false
     description: >
-      JSON array of facility configs for kNN pass. Same structure as facilities
-      but only facilities with text_embedding field. Each element may also include
-      f_patient_id, f_name, f_age, f_gender, etc. for normalizing kNN hits.
+      JSON array of facilities with compatible indexed embeddings in a common field. Specify index_pattern
+      and optionally embedding_field for each. Normalization uses the matching map in facilities.
 
-# ---------------------------------------------------------------------------
-# Normalized cohort index schema:
-#   patient_id        keyword     (always 9-digit string, zero-padded)
-#   patient_name      text+kw
-#   age               integer     (midpoint for ranges)
-#   age_raw           keyword     (original: "67" or "60-70")
-#   gender            keyword     (English: male/female)
-#   conditions        keyword[]
-#   medications       keyword[]
-#   icd10_codes       keyword[]
-#   smoking           keyword     ("true"/"false"/"unknown")
-#   department        keyword
-#   diagnosis         text+kw
-#   clinical_notes    text
-#   document_date     keyword     (original format preserved)
-#   doc_type          keyword
-#   source_facility   keyword     (Hebrew facility name)
-#   source_index      keyword     (original ES index)
-#   match_confidence  keyword     ("strict" or "probable")
-#   match_explanation  text        (human-readable caveats)
-# ---------------------------------------------------------------------------
+consts:
+  source_prefix: medical_
+  source_indices: ''
+  embedding_inference_id: e5_embedder
+  semantic_enabled: true
 
-# ===========================================================================
-# STEPS
-# ===========================================================================
+  validate_request: |
+    boolean safeName(String value, String extra, int maxLength) {
+      if (value.length() == 0 || value.length() > maxLength) return false;
+      String alphanumeric = 'abcdefghijklmnopqrstuvwxyz0123456789';
+      if (alphanumeric.indexOf(value.substring(0, 1)) < 0) return false;
+      String alphabet = alphanumeric + extra;
+      for (int i = 1; i < value.length(); i++) {
+        if (alphabet.indexOf(value.substring(i, i + 1)) < 0) return false;
+      }
+      return true;
+    }
+
+    int bound(String value) {
+      if (value.length() == 0) return -1;
+      int parsed = Integer.parseInt(value);
+      if (parsed < 0) throw new IllegalArgumentException('Age bounds must be nonnegative integers');
+      return parsed;
+    }
+
+    void checkValues(def values) {
+      if (!(values instanceof List) || values.size() > 100) {
+        throw new IllegalArgumentException('Criteria require JSON arrays of up to 100 entries');
+      }
+      boolean grouped = values.size() > 0 && values[0] instanceof List;
+      for (def entry : values) {
+        if (!grouped && entry instanceof String && entry.trim().length() > 0) continue;
+        if (!grouped || !(entry instanceof List) || entry.size() == 0 || entry.size() > 100) {
+          throw new IllegalArgumentException('Use nonempty strings or nonempty groups of string alternatives');
+        }
+        for (def term : entry) {
+          if (!(term instanceof String) || term.trim().length() == 0) {
+            throw new IllegalArgumentException('Criterion values must be nonempty strings');
+          }
+        }
+      }
+    }
+
+    if (!safeName(params.cohort_name, '_', 64)) {
+      throw new IllegalArgumentException('cohort_name must use 1-64 lowercase letters, digits or underscores, starting with a letter or digit');
+    }
+    int minimum = bound(params.age_min);
+    int maximum = bound(params.age_max);
+    if (maximum >= 0 && minimum > maximum) throw new IllegalArgumentException('age_min exceeds age_max');
+    if (!['', 'male', 'female'].contains(params.gender)) throw new IllegalArgumentException('Invalid gender filter');
+    if (!['', 'true', 'false'].contains(params.smoking)) throw new IllegalArgumentException('Invalid smoking filter');
+    checkValues(params.conditions);
+    checkValues(params.medications);
+    checkValues(params.icd10);
+
+    if (!(params.facilities instanceof List) || params.facilities.size() == 0 || params.facilities.size() > 50) {
+      throw new IllegalArgumentException('Provide 1-50 source facility maps');
+    }
+    Set exactNames = new HashSet();
+    for (String name : params.source_indices.splitOnToken(',')) {
+      if (name.trim().length() > 0) exactNames.add(name.trim());
+    }
+    Set patterns = new HashSet();
+    Set boundFields = new HashSet();
+    List fieldKeys = ['f_patient_id', 'f_name', 'f_age', 'f_gender', 'f_smoking', 'f_conditions',
+      'f_medications', 'f_icd10', 'f_notes', 'f_department', 'f_diagnosis', 'f_date', 'f_doc_type'];
+    List hintKeys = ['t_patient_id', 't_age', 't_smoking'];
+    Map aliasBindings = ['gender_aliases': 'f_gender', 'smoking_aliases': 'f_smoking',
+      'conditions_aliases': 'f_conditions', 'medications_aliases': 'f_medications', 'icd10_aliases': 'f_icd10'];
+    for (def facility : params.facilities) {
+      if (!(facility instanceof Map) || !(facility.index_pattern instanceof String) ||
+          !(facility.display_name instanceof String) || facility.display_name.trim().length() == 0 ||
+          facility.display_name.length() > 200) {
+        throw new IllegalArgumentException('Each facility needs an index_pattern and a display_name');
+      }
+      String pattern = facility.index_pattern;
+      boolean wildcard = pattern.endsWith('*');
+      String stem = wildcard ? pattern.substring(0, pattern.length() - 1) : pattern;
+      if (!safeName(stem, '_-', 200) || !stem.startsWith(params.source_prefix) ||
+          stem.length() <= params.source_prefix.length() ||
+          (!exactNames.isEmpty() && (wildcard || !exactNames.contains(pattern)))) {
+        throw new IllegalArgumentException('Facility index is outside the configured source scope: ' + pattern);
+      }
+      for (String other : patterns) {
+        boolean otherWildcard = other.endsWith('*');
+        String otherStem = otherWildcard ? other.substring(0, other.length() - 1) : other;
+        if (pattern.equals(other) || (wildcard && otherStem.startsWith(stem)) ||
+            (otherWildcard && stem.startsWith(otherStem))) {
+          throw new IllegalArgumentException('Facility index patterns overlap: ' + pattern + ' and ' + other);
+        }
+      }
+      patterns.add(pattern);
+      if (facility.confidence != null && !['strict', 'probable'].contains(facility.confidence)) {
+        throw new IllegalArgumentException('Invalid facility confidence for ' + pattern);
+      }
+      if (facility.patient_id_width != null && (!(facility.patient_id_width instanceof Number) ||
+          facility.patient_id_width < 0 || facility.patient_id_width > 64 ||
+          facility.patient_id_width.doubleValue() != facility.patient_id_width.intValue())) {
+        throw new IllegalArgumentException('patient_id_width must be an integer from 0 to 64');
+      }
+      if (facility.caveats != null && !(facility.caveats instanceof String)) {
+        throw new IllegalArgumentException('caveats must be a string');
+      }
+      for (def entry : facility.entrySet()) {
+        if ((entry.key.startsWith('f_') && !fieldKeys.contains(entry.key)) ||
+            (entry.key.startsWith('t_') && !hintKeys.contains(entry.key))) {
+          throw new IllegalArgumentException('Unknown facility key ' + entry.key + ' for ' + pattern + '. Use f_conditions, f_medications or f_icd10 to bind an array field.');
+        }
+        if (fieldKeys.contains(entry.key)) {
+          if (!(entry.value instanceof String)) throw new IllegalArgumentException('Field bindings must be strings for ' + pattern);
+          if (entry.value.trim().length() > 0) boundFields.add(entry.key);
+        }
+      }
+      for (def entry : aliasBindings.entrySet()) {
+        if (facility[entry.key] instanceof Map && !facility[entry.key].isEmpty() &&
+            (facility[entry.value] == null || facility[entry.value].trim().length() == 0)) {
+          throw new IllegalArgumentException(entry.key + ' requires a source field in ' + entry.value + ' for ' + pattern);
+        }
+      }
+      for (String key : ['gender_aliases', 'smoking_aliases']) {
+        def aliases = facility[key];
+        if (aliases == null) continue;
+        if (!(aliases instanceof Map) || aliases.size() > 100) throw new IllegalArgumentException('Invalid ' + key);
+        for (def entry : aliases.entrySet()) {
+          List options = key.equals('gender_aliases') ? ['male', 'female', 'unknown'] : ['true', 'false', 'unknown'];
+          if (!options.contains(entry.value) || entry.key.trim().length() == 0) {
+            throw new IllegalArgumentException('Invalid source value or normalization target in ' + key);
+          }
+        }
+      }
+      for (String key : ['conditions_aliases', 'medications_aliases', 'icd10_aliases']) {
+        def aliases = facility[key];
+        if (aliases == null) continue;
+        if (!(aliases instanceof Map) || aliases.size() > 100) throw new IllegalArgumentException('Invalid ' + key);
+        for (def entry : aliases.entrySet()) {
+          if (entry.key.trim().length() == 0 || !(entry.value instanceof List)) {
+            throw new IllegalArgumentException('Expected criterion names mapped to arrays in ' + key);
+          }
+          checkValues(entry.value);
+          if (entry.value.size() > 0 && entry.value[0] instanceof List) {
+            throw new IllegalArgumentException('Alias arrays must be flat in ' + key);
+          }
+        }
+      }
+    }
+    Map requested = [
+      'f_age': minimum >= 0 || maximum >= 0, 'f_gender': params.gender.length() > 0,
+      'f_smoking': params.smoking.length() > 0, 'f_conditions': params.conditions.size() > 0,
+      'f_medications': params.medications.size() > 0, 'f_icd10': params.icd10.size() > 0
+    ];
+    if (params.search_text != null && params.search_text.trim().length() > 0 && !requested.containsValue(true)) {
+      throw new IllegalArgumentException('Text alone cannot establish strict eligibility. Provide a structured criterion or use a separate search.');
+    }
+    for (def entry : requested.entrySet()) {
+      if (entry.value && !boundFields.contains(entry.key)) {
+        throw new IllegalArgumentException('A requested filter has no ' + entry.key + ' binding in any source. Discover the field or resolve the unsupported filter before running.');
+      }
+    }
+    if (!(params.knn_facilities instanceof List) || params.knn_facilities.size() > 50) {
+      throw new IllegalArgumentException('knn_facilities must be a JSON array of up to 50 entries');
+    }
+    Set semanticPatterns = new HashSet();
+    String commonField = null;
+    int scopeLength = 0;
+    for (def facility : params.knn_facilities) {
+      if (!(facility instanceof Map) || !patterns.contains(facility.index_pattern) ||
+          !semanticPatterns.add(facility.index_pattern)) {
+        throw new IllegalArgumentException('Semantic sources must be a unique subset of facilities');
+      }
+      if (facility.embedding_field != null && (!(facility.embedding_field instanceof String) ||
+          !safeName(facility.embedding_field, '_.-', 128))) {
+        throw new IllegalArgumentException('Invalid embedding field');
+      }
+      String field = facility.embedding_field == null ? 'text_embedding' : facility.embedding_field;
+      if (commonField != null && !commonField.equals(field)) {
+        throw new IllegalArgumentException('Semantic sources must use the same embedding field');
+      }
+      commonField = field;
+      scopeLength += facility.index_pattern.length() + 1;
+    }
+    if (scopeLength > 3500) throw new IllegalArgumentException('Semantic source scope exceeds the search path limit');
+    return params.cohort_name;
+
+  normalize_record: |
+    def readField(def source, def binding) {
+      if (!(binding instanceof String) || binding.length() == 0) return null;
+      if (source.containsKey(binding)) return source[binding];
+      def value = source;
+      for (String key : binding.splitOnToken('.')) {
+        if (!(value instanceof Map)) return null;
+        value = value[key];
+      }
+      return value;
+    }
+
+    def sourceBinding(Map source, def binding) {
+      if (binding instanceof String && binding.endsWith('.keyword') && !source.containsKey(binding)) {
+        String parent = binding.substring(0, binding.length() - '.keyword'.length());
+        def value = readField(source, parent);
+        if (value instanceof String || value instanceof Number || value instanceof Boolean || value instanceof List) return parent;
+      }
+      return binding;
+    }
+
+    String scalar(def raw) {
+      if (raw instanceof String || raw instanceof Number || raw instanceof Boolean) {
+        String value = String.valueOf(raw);
+        if (value.trim().length() > 0) return value;
+      }
+      return null;
+    }
+
+    String comparable(def value) {
+      String text = scalar(value);
+      return text == null ? '' : text.trim().toLowerCase(Locale.ROOT);
+    }
+
+    List values(def raw) {
+      List items = raw instanceof List ? raw : [raw];
+      List output = new ArrayList();
+      for (def item : items) {
+        String text = scalar(item);
+        if (text != null) output.add(text);
+      }
+      return output;
+    }
+
+    boolean matchesAny(List choices, Set observed, def aliases) {
+      for (String choice : choices) {
+        if (observed.contains(comparable(choice))) return true;
+        if (aliases != null && aliases.containsKey(choice)) {
+          for (def alias : aliases[choice]) {
+            if (observed.contains(comparable(alias))) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    boolean matches(List requested, List observed, def aliases) {
+      if (requested.size() == 0) return true;
+      Set terms = new HashSet();
+      for (def value : observed) terms.add(comparable(value));
+      if (!(requested[0] instanceof List)) return matchesAny(requested, terms, aliases);
+      for (List group : requested) {
+        if (!matchesAny(group, terms, aliases)) return false;
+      }
+      return true;
+    }
+
+    String canonical(def value, def aliases, List defaults) {
+      String actual = comparable(value);
+      if (actual.length() == 0 || actual.equals('unknown')) return 'unknown';
+      if (aliases != null) {
+        for (def entry : aliases.entrySet()) {
+          if (actual.equals(comparable(entry.key))) return entry.value;
+        }
+      }
+      // Common yes/no encodings on an explicitly bound boolean field.
+      // Facility-specific aliases always take precedence.
+      if (defaults.contains('true')) {
+        if (actual.equals('y') || actual.equals('yes')) return 'true';
+        if (actual.equals('n') || actual.equals('no')) return 'false';
+      }
+      return defaults.contains(actual) ? actual : 'unknown';
+    }
+
+    int wholeAge(String text) {
+      try {
+        int value = Integer.parseInt(text.trim());
+        return value >= 0 ? value : -1;
+      } catch (Exception e) {
+        return -1;
+      }
+    }
+
+    List ageBounds(String raw) {
+      if (raw == null) return [];
+      String input = raw.replace('–', '-').replace('—', '-').replace('−', '-').trim();
+      int dash = input.indexOf('-');
+      if (dash < 0) {
+        int age = wholeAge(input);
+        return age < 0 ? [] : [age, age];
+      }
+      if (dash == 0) return [];
+      int lower = wholeAge(input.substring(0, dash));
+      int upper = wholeAge(input.substring(dash + 1));
+      return lower < 0 || upper < lower ? [] : [lower, upper];
+    }
+
+    boolean digits(String text) {
+      if (text.length() == 0) return false;
+      for (int i = 0; i < text.length(); i++) {
+        if (!Character.isDigit(text.charAt(i))) return false;
+      }
+      return true;
+    }
+
+    String patientId(def raw, def hint, int width) {
+      String id = scalar(raw);
+      if (id == null || raw instanceof Boolean) return null;
+      if (raw instanceof Float || raw instanceof Double) {
+        double number = raw.doubleValue();
+        if (number < 0 || number > 9007199254740991.0 || number != (long)number) return null;
+        id = String.valueOf((long)number);
+      } else if (raw instanceof String && 'float'.equals(hint)) {
+        int dot = id.indexOf('.');
+        if (dot > 0 && digits(id.substring(0, dot))) {
+          String fraction = id.substring(dot + 1);
+          if (fraction.length() > 0 && fraction.replace('0', '').length() == 0) id = id.substring(0, dot);
+        }
+      }
+      if (width > id.length() && digits(id)) {
+        while (id.length() < width) id = '0' + id;
+      }
+      return id;
+    }
+
+    boolean matchesIndex(String index, String pattern) {
+      return pattern.endsWith('*') ? index.startsWith(pattern.substring(0, pattern.length() - 1)) : index.equals(pattern);
+    }
+
+    def source = ctx._source;
+    String sourceIndex = ctx._index;
+    String sourceId = ctx._id;
+    if (!sourceIndex.startsWith(params.source_prefix)) { ctx.op = 'noop'; return; }
+    boolean semantic = params.containsKey('hits');
+    def facility = params.facility;
+    def score = null;
+    if (semantic) {
+      for (def hit : params.hits) {
+        if (sourceIndex.equals(hit._index) && sourceId.equals(hit._id)) {
+          score = hit._score;
+          break;
+        }
+      }
+      if (score == null) { ctx.op = 'noop'; return; }
+      for (def mapping : params.facilities) {
+        if (params.semantic_patterns.contains(mapping.index_pattern) && matchesIndex(sourceIndex, mapping.index_pattern)) {
+          facility = mapping;
+          break;
+        }
+      }
+    }
+    if (facility == null || !matchesIndex(sourceIndex, facility.index_pattern)) { ctx.op = 'noop'; return; }
+
+    Map fieldMap = [
+      'patient_id': facility.f_patient_id, 'patient_name': facility.f_name,
+      'age': facility.f_age, 'gender': facility.f_gender, 'smoking': facility.f_smoking,
+      'conditions': facility.f_conditions, 'medications': facility.f_medications,
+      'icd10_codes': facility.f_icd10, 'clinical_notes': facility.f_notes,
+      'department': facility.f_department, 'diagnosis': facility.f_diagnosis,
+      'document_date': facility.f_date, 'doc_type': facility.f_doc_type ?: 'doc_type'
+    ];
+    for (String key : fieldMap.keySet()) fieldMap[key] = sourceBinding(source, fieldMap[key]);
+    String ageRaw = scalar(readField(source, fieldMap.age));
+    List ages = ageBounds(ageRaw);
+    String genderRaw = scalar(readField(source, fieldMap.gender));
+    String smokingRaw = scalar(readField(source, fieldMap.smoking));
+    String gender = canonical(genderRaw, facility.gender_aliases, ['male', 'female']);
+    String smoking = canonical(smokingRaw, facility.smoking_aliases, ['true', 'false']);
+    List conditions = values(readField(source, fieldMap.conditions));
+    List medications = values(readField(source, fieldMap.medications));
+    List codes = values(readField(source, fieldMap.icd10_codes));
+    boolean ageRequested = params.age_min.length() > 0 || params.age_max.length() > 0;
+    int lowerBound = params.age_min.length() > 0 ? Integer.parseInt(params.age_min) : 0;
+    int upperBound = params.age_max.length() > 0 ? Integer.parseInt(params.age_max) : Integer.MAX_VALUE;
+    boolean genderMismatch = params.gender.length() > 0 && !params.gender.equals(gender);
+    boolean smokingMismatch = params.smoking.length() > 0 && !params.smoking.equals(smoking);
+    boolean ageDisjoint = ageRequested && !ages.isEmpty() && (ages[1] < lowerBound || ages[0] > upperBound);
+    boolean ageUncertain = ageRequested && !ages.isEmpty() && (ages[0] < lowerBound || ages[1] > upperBound);
+    if (ageDisjoint || (genderMismatch && !gender.equals('unknown')) || (smokingMismatch && !smoking.equals('unknown'))) {
+      ctx.op = 'noop'; return;
+    }
+    if (!semantic) {
+      if (genderMismatch || smokingMismatch || (ageRequested && ages.isEmpty()) ||
+          !matches(params.conditions, conditions, facility.conditions_aliases) ||
+          !matches(params.medications, medications, facility.medications_aliases) ||
+          !matches(params.icd10, codes, facility.icd10_aliases)) {
+        ctx.op = 'noop'; return;
+      }
+    }
+
+    Map output = new HashMap();
+    for (String target : ['patient_name', 'clinical_notes', 'department', 'diagnosis', 'document_date', 'doc_type']) {
+      output[target] = scalar(readField(source, fieldMap[target]));
+    }
+    String notes = output.clinical_notes;
+    if (notes != null) output.evidence_snippet = notes.length() > 220 ? notes.substring(0, 220) : notes;
+    def rawId = readField(source, fieldMap.patient_id);
+    int width = facility.patient_id_width == null ? 0 : facility.patient_id_width.intValue();
+    output.patient_id = patientId(rawId, facility.t_patient_id, width);
+    output.patient_id_raw = scalar(rawId);
+    output.age_raw = ageRaw;
+    if (!ages.isEmpty()) {
+      int lower = ages[0];
+      int upper = ages[1];
+      output.age = lower + (upper - lower) / 2;
+      output.age_min = lower;
+      output.age_max = upper;
+    }
+    output.gender = gender;
+    output.gender_raw = genderRaw;
+    output.smoking = smoking;
+    output.smoking_raw = smokingRaw;
+    output.conditions = conditions;
+    output.medications = medications;
+    output.icd10_codes = codes;
+    output.source_facility = facility.display_name;
+    output.source_index = sourceIndex;
+    output.source_doc_id = sourceId;
+    output.source_field_map = fieldMap;
+    output.match_method = semantic ? 'semantic' : 'structured';
+    output.match_confidence = semantic || ageUncertain || 'probable'.equals(facility.confidence) ? 'probable' : 'strict';
+    String explanation;
+    if (semantic) {
+      output.knn_score = score;
+      explanation = 'Unverified semantic candidate. Review all requested criteria.';
+    } else if (ageUncertain) {
+      explanation = 'Other structured criteria matched. The recorded age range only partly overlaps the requested bounds.';
+    } else if ('probable'.equals(facility.confidence)) {
+      explanation = 'Structured criteria matched against a source with limited confidence.';
+    } else {
+      explanation = 'All requested criteria are supported by structured fields.';
+    }
+    if (facility.caveats != null && facility.caveats.length() > 0) explanation += ' ' + facility.caveats;
+    output.match_explanation = explanation;
+    ctx._source = output;
+    ctx._id = (sourceIndex + ':' + sourceId).sha256();
+    ctx._routing = null;
+
 steps:
-
-  # ─────────────────────────────────────────────────────────────────────────
-  # Step 1: Delete existing cohort index (idempotent re-run)
-  # ─────────────────────────────────────────────────────────────────────────
-  - name: delete_existing
-    type: elasticsearch.request
-    on-failure:
-      continue: true
+  - name: parse_request
+    type: data.set
     with:
-      method: DELETE
-      path: "/cohort_{{ inputs.cohort_name }}"
+      facilities: "${{ inputs.facilities | json_parse }}"
+      conditions: "${{ inputs.conditions | default: '[]' | json_parse }}"
+      medications: "${{ inputs.medications | default: '[]' | json_parse }}"
+      icd10: "${{ inputs.icd10 | default: '[]' | json_parse }}"
+      # Select the empty array before the top-level foreach for the 9.4 runtime.
+      knn_facilities_json: >-
+        {%- assign text = inputs.search_text | default: '' | strip -%}
+        {%- if consts.semantic_enabled and text != '' -%}
+        {{ inputs.knn_facilities | default: '[]' }}
+        {%- else -%}[]{%- endif -%}
 
-  # ─────────────────────────────────────────────────────────────────────────
-  # Step 1b: Create ingest pipeline for patient_id normalization
-  # ─────────────────────────────────────────────────────────────────────────
-  - name: create_normalize_pipeline
+  - name: validate_request
     type: elasticsearch.request
-    on-failure:
-      continue: true
     with:
-      method: PUT
-      path: "/_ingest/pipeline/cohort_normalize_patient_id"
+      method: POST
+      path: /_scripts/painless/_execute
       body:
-        description: "Normalize patient_id + add evidence_snippet"
-        processors:
-          - script:
-              source: >
-                def pid = ctx.patient_id;
-                if (pid != null) {
-                  String s = pid instanceof String ? pid : pid.toString();
-                  if (s.length() > 0) {
-                    int dot = s.indexOf('.');
-                    if (dot >= 0) { s = s.substring(0, dot); }
-                    while (s.length() < 9) { s = '0' + s; }
-                    ctx.patient_id = s;
-                  }
-                }
+        script:
+          source: "{{ consts.validate_request }}"
+          params:
+            cohort_name: "{{ inputs.cohort_name }}"
+            search_text: "{{ inputs.search_text | default: '' }}"
+            source_prefix: "{{ consts.source_prefix }}"
+            source_indices: "{{ consts.source_indices }}"
+            facilities: "${{ variables.facilities }}"
+            knn_facilities: "${{ variables.knn_facilities_json | json_parse }}"
+            conditions: "${{ variables.conditions }}"
+            medications: "${{ variables.medications }}"
+            icd10: "${{ variables.icd10 }}"
+            gender: "{{ inputs.gender | default: '' | strip | downcase }}"
+            smoking: "{{ inputs.smoking | default: '' | strip | downcase }}"
+            age_min: "{{ inputs.age_min | default: '' | strip }}"
+            age_max: "{{ inputs.age_max | default: '' | strip }}"
 
-                def notes = ctx.clinical_notes;
-                if (notes != null) {
-                  String t = notes instanceof String ? notes : notes.toString();
-                  if (t.length() > 220) { t = t.substring(0, 220); }
-                  ctx.evidence_snippet = t;
-                }
-
-  # ─────────────────────────────────────────────────────────────────────────
-  # Step 2: Create cohort index with normalized mapping
-  # ─────────────────────────────────────────────────────────────────────────
   - name: create_cohort_index
     type: elasticsearch.request
     with:
       method: PUT
-      path: "/cohort_{{ inputs.cohort_name }}"
+      path: "/cohort_{{ steps.validate_request.output.result }}"
       body:
         settings:
           number_of_shards: 1
           number_of_replicas: 0
-          default_pipeline: cohort_normalize_patient_id
         mappings:
+          dynamic: strict
           properties:
-            patient_id:
-              type: keyword
+            patient_id: { type: keyword, ignore_above: 8191 }
+            patient_id_raw: { type: keyword, ignore_above: 8191 }
             patient_name:
               type: text
               fields:
-                keyword:
-                  type: keyword
-            age:
-              type: integer
-            age_raw:
-              type: keyword
-            gender:
-              type: keyword
-            conditions:
-              type: keyword
-            medications:
-              type: keyword
-            icd10_codes:
-              type: keyword
-            smoking:
-              type: keyword
-            department:
-              type: keyword
+                keyword: { type: keyword, ignore_above: 8191 }
+            age: { type: integer }
+            age_min: { type: integer }
+            age_max: { type: integer }
+            age_raw: { type: keyword, ignore_above: 8191 }
+            gender: { type: keyword }
+            gender_raw: { type: keyword, ignore_above: 8191 }
+            conditions: { type: keyword, ignore_above: 8191 }
+            medications: { type: keyword, ignore_above: 8191 }
+            icd10_codes: { type: keyword, ignore_above: 8191 }
+            smoking: { type: keyword }
+            smoking_raw: { type: keyword, ignore_above: 8191 }
+            department: { type: keyword, ignore_above: 8191 }
             diagnosis:
               type: text
               fields:
-                keyword:
-                  type: keyword
-            clinical_notes:
-              type: text
-            evidence_snippet:
-              type: text
-            document_date:
-              type: keyword
-            doc_type:
-              type: keyword
-            source_facility:
-              type: keyword
-            source_index:
-              type: keyword
-            match_confidence:
-              type: keyword
-            match_explanation:
-              type: text
-            knn_score:
-              type: float
-            source_field_map:
-              properties:
-                patient_id:
-                  type: keyword
-                patient_name:
-                  type: keyword
-                age:
-                  type: keyword
-                gender:
-                  type: keyword
-                smoking:
-                  type: keyword
-                conditions:
-                  type: keyword
-                medications:
-                  type: keyword
-                icd10_codes:
-                  type: keyword
-                clinical_notes:
-                  type: keyword
-                department:
-                  type: keyword
-                diagnosis:
-                  type: keyword
-                document_date:
-                  type: keyword
-            text_embedding:
-              type: dense_vector
-              dims: 1024
-              index: true
-              similarity: cosine
+                keyword: { type: keyword, ignore_above: 8191 }
+            clinical_notes: { type: text }
+            evidence_snippet: { type: text }
+            document_date: { type: keyword, ignore_above: 8191 }
+            doc_type: { type: keyword, ignore_above: 8191 }
+            source_facility: { type: keyword }
+            source_index: { type: keyword }
+            source_doc_id: { type: keyword }
+            match_confidence: { type: keyword }
+            match_method: { type: keyword }
+            match_explanation: { type: text }
+            knn_score: { type: float }
+            source_field_map: { type: flattened }
 
-  # ─────────────────────────────────────────────────────────────────────────
-  # Step 3: Strict pass — foreach facility, single parameterized Painless
-  # ─────────────────────────────────────────────────────────────────────────
   - name: reindex_facilities
     type: foreach
-    foreach: "{{ inputs.facilities | json_parse }}"
+    foreach: "${{ variables.facilities }}"
     steps:
       - name: reindex_facility
         type: elasticsearch.request
-        on-failure:
-          continue: true
         with:
           method: POST
-          path: "/_reindex"
+          path: /_reindex
           body:
             source:
               index: "{{ foreach.item.index_pattern }}"
             dest:
-              index: "cohort_{{ inputs.cohort_name }}"
+              index: "cohort_{{ steps.validate_request.output.result }}"
+              op_type: create
             script:
               lang: painless
+              source: "{{ consts.normalize_record }}"
               params:
-                f_patient_id: "{{ foreach.item.f_patient_id | default: '' }}"
-                f_name: "{{ foreach.item.f_name | default: '' }}"
-                f_age: "{{ foreach.item.f_age | default: '' }}"
-                f_gender: "{{ foreach.item.f_gender | default: '' }}"
-                f_smoking: "{{ foreach.item.f_smoking | default: '' }}"
-                f_conditions: "{{ foreach.item.f_conditions | default: '' }}"
-                f_medications: "{{ foreach.item.f_medications | default: '' }}"
-                f_icd10: "{{ foreach.item.f_icd10 | default: '' }}"
-                f_notes: "{{ foreach.item.f_notes | default: '' }}"
-                f_department: "{{ foreach.item.f_department | default: '' }}"
-                f_diagnosis: "{{ foreach.item.f_diagnosis | default: '' }}"
-                f_date: "{{ foreach.item.f_date | default: '' }}"
-                t_patient_id: "{{ foreach.item.t_patient_id | default: 'keyword' }}"
-                t_age: "{{ foreach.item.t_age | default: 'integer' }}"
-                t_smoking: "{{ foreach.item.t_smoking | default: '' }}"
-                display_name: "{{ foreach.item.display_name | default: '' }}"
-                confidence: "{{ foreach.item.confidence | default: 'strict' }}"
-                caveats: "{{ foreach.item.caveats | default: '' }}"
-                conditions: "{{ inputs.conditions | default: '' }}"
-                age_min: "{{ inputs.age_min | default: '' }}"
-                age_max: "{{ inputs.age_max | default: '' }}"
-                gender: "{{ inputs.gender | default: '' }}"
-                smoking: "{{ inputs.smoking | default: '' }}"
-                medications: "{{ inputs.medications | default: '' }}"
-                icd10: "{{ inputs.icd10 | default: '' }}"
-              source: |
-                // ── Generic reindex: field names from params.f_*, types from params.t_* ──
-                def getF(def src, String fname) {
-                  if (fname == null || fname.length() == 0) return null;
-                  return src.containsKey(fname) ? src[fname] : null;
-                }
+                facility: "${{ foreach.item }}"
+                source_prefix: "{{ consts.source_prefix }}"
+                conditions: "${{ variables.conditions }}"
+                medications: "${{ variables.medications }}"
+                icd10: "${{ variables.icd10 }}"
+                gender: "{{ inputs.gender | default: '' | strip | downcase }}"
+                smoking: "{{ inputs.smoking | default: '' | strip | downcase }}"
+                age_min: "{{ inputs.age_min | default: '' | strip }}"
+                age_max: "{{ inputs.age_max | default: '' | strip }}"
 
-                // Parse JSON array params
-                List conds = new ArrayList(); List meds = new ArrayList(); List codes = new ArrayList();
-                if (params.conditions != null && params.conditions.length() > 2) {
-                  String s = params.conditions.substring(1, params.conditions.length() - 1);
-                  for (String v : s.splitOnToken(',')) { conds.add(v.trim().replace('"', '')); }
-                }
-                if (params.medications != null && params.medications.length() > 2) {
-                  String s = params.medications.substring(1, params.medications.length() - 1);
-                  for (String v : s.splitOnToken(',')) { meds.add(v.trim().replace('"', '')); }
-                }
-                if (params.icd10 != null && params.icd10.length() > 2) {
-                  String s = params.icd10.substring(1, params.icd10.length() - 1);
-                  for (String v : s.splitOnToken(',')) { codes.add(v.trim().replace('"', '')); }
-                }
-                int ageMin = params.age_min != null && params.age_min.length() > 0 ? Integer.parseInt(params.age_min) : -1;
-                int ageMax = params.age_max != null && params.age_max.length() > 0 ? Integer.parseInt(params.age_max) : 999;
-                def src = ctx._source;
-
-                // ── FILTER: conditions ──
-                if (conds.size() > 0) {
-                  if (params.f_conditions.length() == 0) { ctx.op = 'noop'; return; }
-                  def dc = getF(src, params.f_conditions);
-                  if (dc == null) dc = [];
-                  if (dc instanceof String) dc = [dc];
-                  boolean hit = false;
-                  for (def c : conds) { for (def d : dc) { if (d != null && d.contains(c)) hit = true; } }
-                  if (!hit) { ctx.op = 'noop'; return; }
-                }
-
-                // ── FILTER: age ──
-                if (ageMin > 0 || ageMax < 999) {
-                  if (params.f_age.length() == 0) { int _skip = 0; }
-                  else if (params.t_age.equals('keyword_range')) {
-                    String ag = getF(src, params.f_age);
-                    if (ag == null) { ctx.op = 'noop'; return; }
-                    String[] parts = ag.splitOnToken('-');
-                    if (parts.length != 2) { ctx.op = 'noop'; return; }
-                    int lo = Integer.parseInt(parts[0].trim());
-                    int hi = Integer.parseInt(parts[1].trim());
-                    if (hi < ageMin || lo > ageMax) { ctx.op = 'noop'; return; }
-                  } else {
-                    def rawAge = getF(src, params.f_age);
-                    if (rawAge == null) { ctx.op = 'noop'; return; }
-                    int age = -1;
-                    try { age = Integer.parseInt(String.valueOf(rawAge)); } catch (Exception e) { ctx.op = 'noop'; return; }
-                    if (age < ageMin || age > ageMax) { ctx.op = 'noop'; return; }
-                  }
-                }
-
-                // ── FILTER: gender ──
-                if (params.gender != null && params.gender.length() > 0) {
-                  if (params.f_gender.length() == 0) { int _skip = 0; }
-                  else {
-                    def g = getF(src, params.f_gender);
-                    if (g == null || !g.equals(params.gender)) { ctx.op = 'noop'; return; }
-                  }
-                }
-
-                // ── FILTER: smoking ──
-                if (params.smoking != null && params.smoking.length() > 0) {
-                  if (params.f_smoking.length() == 0) { int _skip = 0; }
-                  else {
-                    def s = getF(src, params.f_smoking);
-                    if (s == null) { ctx.op = 'noop'; return; }
-                    if (params.t_smoking.equals('boolean')) {
-                      boolean expected = params.smoking.equals('true');
-                      if (s != expected) { ctx.op = 'noop'; return; }
-                    } else {
-                      if (!String.valueOf(s).equals(params.smoking)) { ctx.op = 'noop'; return; }
-                    }
-                  }
-                }
-
-                // ── FILTER: medications ──
-                if (meds.size() > 0) {
-                  if (params.f_medications.length() == 0) { ctx.op = 'noop'; return; }
-                  def dm = getF(src, params.f_medications);
-                  if (dm == null) dm = [];
-                  if (dm instanceof String) dm = [dm];
-                  boolean hit = false;
-                  for (def m : meds) { for (def d : dm) { if (d != null && d.contains(m)) hit = true; } }
-                  if (!hit) { ctx.op = 'noop'; return; }
-                }
-
-                // ── FILTER: icd10 ──
-                if (codes.size() > 0) {
-                  if (params.f_icd10.length() == 0) { ctx.op = 'noop'; return; }
-                  def di = getF(src, params.f_icd10);
-                  if (di == null) di = [];
-                  if (di instanceof String) di = [di];
-                  boolean hit = false;
-                  for (def c : codes) { for (def d : di) { if (d != null && d.contains(c)) hit = true; } }
-                  if (!hit) { ctx.op = 'noop'; return; }
-                }
-
-                // ── NORMALIZE output ──
-                def out = new HashMap();
-
-                // Patient ID (type-aware: keyword → direct, long/float → cast + pad)
-                def rawPid = getF(src, params.f_patient_id);
-                String pid = '';
-                if (rawPid != null) {
-                  if (params.t_patient_id.equals('long') || params.t_patient_id.equals('float')) {
-                    pid = String.valueOf((long) rawPid);
-                    while (pid.length() < 9) { pid = '0' + pid; }
-                  } else {
-                    pid = String.valueOf(rawPid);
-                  }
-                }
-                out.put('patient_id', pid);
-                out.put('patient_name', getF(src, params.f_name) ?: '');
-
-                // Age (type-aware: integer → direct, keyword_range → midpoint)
-                def rawAge = getF(src, params.f_age);
-                if (params.t_age.equals('keyword_range') && rawAge != null && rawAge.contains('-')) {
-                  String[] parts = rawAge.splitOnToken('-');
-                  out.put('age', (Integer.parseInt(parts[0].trim()) + Integer.parseInt(parts[1].trim())) / 2);
-                  out.put('age_raw', rawAge);
-                } else if (rawAge != null) {
-                  int av = -1;
-                  try { av = Integer.parseInt(String.valueOf(rawAge)); } catch (Exception e) {}
-                  out.put('age', av > 0 ? av : null);
-                  out.put('age_raw', String.valueOf(rawAge));
-                } else {
-                  out.put('age', null);
-                  out.put('age_raw', '');
-                }
-
-                out.put('gender', getF(src, params.f_gender) ?: '');
-                out.put('conditions', getF(src, params.f_conditions) ?: []);
-                out.put('medications', getF(src, params.f_medications) ?: []);
-                out.put('icd10_codes', getF(src, params.f_icd10) ?: []);
-
-                def smoke = getF(src, params.f_smoking);
-                out.put('smoking', smoke != null ? String.valueOf(smoke) : 'unknown');
-
-                out.put('department', getF(src, params.f_department) ?: '');
-                out.put('diagnosis', getF(src, params.f_diagnosis) ?: '');
-                out.put('clinical_notes', getF(src, params.f_notes) ?: '');
-                if (src.containsKey('text_embedding')) { out.put('text_embedding', src.text_embedding); }
-                out.put('document_date', getF(src, params.f_date) ?: '');
-                out.put('doc_type', src.containsKey('doc_type') ? src.doc_type : '');
-                out.put('source_facility', params.display_name);
-                out.put('source_index', ctx._index);
-                out.put('match_confidence', params.confidence);
-                String expl = 'Matched via structured fields';
-                if (params.caveats.length() > 0) expl = expl + '; ' + params.caveats;
-                out.put('match_explanation', expl);
-
-                def sf = new HashMap();
-                sf.put('patient_id', params.f_patient_id);
-                sf.put('patient_name', params.f_name);
-                sf.put('age', params.f_age);
-                sf.put('gender', params.f_gender);
-                sf.put('smoking', params.f_smoking);
-                sf.put('conditions', params.f_conditions);
-                sf.put('medications', params.f_medications);
-                sf.put('icd10_codes', params.f_icd10);
-                sf.put('clinical_notes', params.f_notes);
-                sf.put('department', params.f_department);
-                sf.put('diagnosis', params.f_diagnosis);
-                sf.put('document_date', params.f_date);
-                out.put('source_field_map', sf);
-
-                ctx._source = out;
-                ctx._id = ctx._id + '_' + ctx._index;
-
-  # ─────────────────────────────────────────────────────────────────────────
-  # Step 4: Semantic kNN pass — nested foreach (facility × hits)
-  # ─────────────────────────────────────────────────────────────────────────
-  # Uses E5 embeddings + kNN search to find semantically similar clinical
-  # notes. Guarded by if: skipped when search_text is empty.
-  # Outer foreach: iterate knn_facilities
-  # Inner foreach: iterate kNN hits, index normalized doc into cohort
-  # Uses op_type=create to deduplicate against strict pass.
-  # ─────────────────────────────────────────────────────────────────────────
-  - name: run_knn_pass
-    type: if
-    condition: "{% if inputs.search_text != blank %}true{% else %}false{% endif %}"
+  - name: semantic_candidates
+    type: foreach
+    # One global search, or no iterations when semantic retrieval is disabled.
+    foreach: "${{ variables.knn_facilities_json | json_parse | slice: 0, 1 }}"
+    iteration-on-failure:
+      continue: true
     steps:
+      - name: knn_search
+        type: elasticsearch.request
+        with:
+          method: POST
+          path: "/{{ variables.knn_facilities_json | json_parse | map: 'index_pattern' | join: ',' }}/_search"
+          query:
+            allow_partial_search_results: false
+          body:
+            size: 12
+            _source: false
+            knn:
+              field: "{{ foreach.item.embedding_field | default: 'text_embedding' }}"
+              k: 12
+              num_candidates: 100
+              query_vector_builder:
+                text_embedding:
+                  model_id: "{{ consts.embedding_inference_id }}"
+                  model_text: "{{ inputs.search_text | strip }}"
+      - name: reindex_candidates
+        type: elasticsearch.request
+        with:
+          method: POST
+          path: /_reindex
+          body:
+            conflicts: proceed
+            source:
+              index: "${{ variables.knn_facilities_json | json_parse | map: 'index_pattern' }}"
+              query:
+                ids:
+                  values: "${{ steps.knn_search.output.hits.hits | map: '_id' }}"
+            dest:
+              index: "cohort_{{ steps.validate_request.output.result }}"
+              op_type: create
+            script:
+              lang: painless
+              source: "{{ consts.normalize_record }}"
+              params:
+                facilities: "${{ variables.facilities }}"
+                semantic_patterns: "${{ variables.knn_facilities_json | json_parse | map: 'index_pattern' }}"
+                source_prefix: "{{ consts.source_prefix }}"
+                hits: "${{ steps.knn_search.output.hits.hits }}"
+                gender: "{{ inputs.gender | default: '' | strip | downcase }}"
+                smoking: "{{ inputs.smoking | default: '' | strip | downcase }}"
+                age_min: "{{ inputs.age_min | default: '' | strip }}"
+                age_max: "{{ inputs.age_max | default: '' | strip }}"
 
-      - name: foreach_knn_facility
-        type: foreach
-        foreach: "{{ inputs.knn_facilities | json_parse }}"
-        on-failure:
-          continue: true
-        steps:
+      - name: record_semantic_status
+        type: data.set
+        with:
+          semantic_status: completed
+          candidates_retrieved: "${{ steps.knn_search.output.hits.hits | size }}"
 
-          - name: knn_search
-            type: elasticsearch.search
-            on-failure:
-              continue: true
-            with:
-              index: "{{ foreach.item.index_pattern }}"
-              size: 50
-              knn:
-                field: text_embedding
-                k: 20
-                num_candidates: 100
-                query_vector_builder:
-                  text_embedding:
-                    model_id: e5_embedder
-                    model_text: "{{ inputs.search_text }}"
-
-          - name: foreach_knn_hits
-            type: foreach
-            foreach: "{{ steps.knn_search.output.hits.hits }}"
-            on-failure:
-              continue: true
-            steps:
-              - name: index_knn_hit
-                type: elasticsearch.request
-                on-failure:
-                  continue: true
-                with:
-                  method: PUT
-                  path: "/cohort_{{ inputs.cohort_name }}/_doc/{{ foreach.item._id }}_{{ foreach.item._index }}?op_type=create"
-                  body:
-                    patient_id: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_patient_id] | default: '' }}"
-                    patient_name: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_name] | default: '' }}"
-                    age: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_age] | default: '' }}"
-                    age_raw: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_age] | default: '' }}"
-                    gender: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_gender] | default: '' }}"
-                    conditions: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_conditions] | default: '' }}"
-                    medications: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_medications] | default: '' }}"
-                    icd10_codes: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_icd10] | default: '' }}"
-                    smoking: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_smoking] | default: 'unknown' }}"
-                    department: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_department] | default: '' }}"
-                    diagnosis: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_diagnosis] | default: '' }}"
-                    clinical_notes: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_notes] | default: '' }}"
-                    document_date: "{{ foreach.item._source[steps.foreach_knn_facility.item.f_date] | default: '' }}"
-                    doc_type: "{{ foreach.item._source.doc_type | default: '' }}"
-                    source_facility: "{{ steps.foreach_knn_facility.item.display_name }}"
-                    source_index: "{{ foreach.item._index }}"
-                    knn_score: "{{ foreach.item._score | default: '' }}"
-                    source_field_map:
-                      patient_id: "{{ steps.foreach_knn_facility.item.f_patient_id | default: '' }}"
-                      patient_name: "{{ steps.foreach_knn_facility.item.f_name | default: '' }}"
-                      age: "{{ steps.foreach_knn_facility.item.f_age | default: '' }}"
-                      gender: "{{ steps.foreach_knn_facility.item.f_gender | default: '' }}"
-                      smoking: "{{ steps.foreach_knn_facility.item.f_smoking | default: '' }}"
-                      conditions: "{{ steps.foreach_knn_facility.item.f_conditions | default: '' }}"
-                      medications: "{{ steps.foreach_knn_facility.item.f_medications | default: '' }}"
-                      icd10_codes: "{{ steps.foreach_knn_facility.item.f_icd10 | default: '' }}"
-                      clinical_notes: "{{ steps.foreach_knn_facility.item.f_notes | default: '' }}"
-                      department: "{{ steps.foreach_knn_facility.item.f_department | default: '' }}"
-                      diagnosis: "{{ steps.foreach_knn_facility.item.f_diagnosis | default: '' }}"
-                      document_date: "{{ steps.foreach_knn_facility.item.f_date | default: '' }}"
-                    match_confidence: probable
-                    match_explanation: "Matched via semantic similarity of clinical text; {{ steps.foreach_knn_facility.item.caveats | default: '' }}"
-
-  # ─────────────────────────────────────────────────────────────────────────
-  # Step 5: Refresh index to make reindexed docs visible
-  # ─────────────────────────────────────────────────────────────────────────
   - name: refresh_cohort
     type: elasticsearch.request
-    on-failure:
-      continue: true
     with:
       method: POST
-      path: "/cohort_{{ inputs.cohort_name }}/_refresh"
+      path: "/cohort_{{ steps.validate_request.output.result }}/_refresh"
 
-  # ─────────────────────────────────────────────────────────────────────────
-  # Step 6: Count results with breakdown
-  # ─────────────────────────────────────────────────────────────────────────
   - name: count_results
     type: elasticsearch.search
     with:
-      index: "cohort_{{ inputs.cohort_name }}"
+      index: "cohort_{{ steps.validate_request.output.result }}"
       size: 0
+      track_total_hits: true
       aggs:
         total:
           value_count:
-            field: "patient_id"
+            field: source_doc_id
         unique_patients:
           cardinality:
-            field: "patient_id"
+            field: patient_id
         by_confidence:
           terms:
-            field: "match_confidence"
+            field: match_confidence
+          aggs:
+            unique_patients:
+              cardinality:
+                field: patient_id
+        by_method:
+          terms:
+            field: match_method
         by_facility:
           terms:
-            field: "source_facility"
-        by_facility_confidence:
-          terms:
-            field: "source_facility"
-            size: 10
+            field: source_facility
+            size: 50
           aggs:
             confidence:
               terms:
-                field: "match_confidence"
+                field: match_confidence
+            unique_patients:
+              cardinality:
+                field: patient_id
+        by_facility_confidence:
+          terms:
+            field: source_facility
+            size: 50
+          aggs:
+            confidence:
+              terms:
+                field: match_confidence
+
+  - name: report_results
+    type: data.set
+    with:
+      cohort_index: "cohort_{{ steps.validate_request.output.result }}"
+      execution_id: "{{ execution.id }}"
+      semantic_status: >-
+        {%- assign sources = variables.knn_facilities_json | json_parse -%}
+        {%- if consts.semantic_enabled == false -%}disabled
+        {%- elsif sources.size == 0 -%}not_requested
+        {%- else -%}{{ variables.semantic_status | default: 'failed' }}{%- endif -%}
+      candidates_retrieved: "${{ variables.candidates_retrieved | default: 0 }}"
+      hits: "${{ steps.count_results.output.hits }}"
+      aggregations: "${{ steps.count_results.output.aggregations }}"

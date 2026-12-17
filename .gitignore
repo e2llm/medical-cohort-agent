@@ -6,3 +6,24 @@ __pycache__/
 *.pyc
 *.egg-info/
 .venv/
+AWS-VM-RUNBOOK.md
+deploy/
+.env.*
+!.env.example
+*.mp4
+*.webm
+.pytest_cache/
+.ruff_cache/
+truth/
+.private/
+wheelhouse/
+*.tar
+*.tar.gz
+*.tar.zst
+*.log
+# Historical local-only hackathon artifacts and ad-hoc live cluster script.
+/test_e2e_cohort.py
+/youtube_description.txt
+**/patients.ndjson
+**/documents.ndjson
+private-truth/

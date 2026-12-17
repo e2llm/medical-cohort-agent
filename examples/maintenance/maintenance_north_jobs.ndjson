@@ -1,0 +1,3 @@
+{"reg":"007","vehicle":"Van 7","service_years":7,"fuel":"diesel","work_codes":["brake wear","noise"],"covered":false,"tech_note":"Squeal on descent. Pads worn.","logged":"2025-11-28"}
+{"reg":"008","vehicle":"Van 8","service_years":5,"fuel":"electric","work_codes":["noise"],"covered":true,"tech_note":"Rattle behind panel.","logged":"2025-11-29"}
+{"reg":"019","vehicle":"Van 19","service_years":9,"fuel":"diesel","work_codes":["brake wear"],"covered":true,"tech_note":"See earlier job.","logged":"2025-12-05"}
