@@ -4,7 +4,7 @@ elasticsearch>=9.6,<9.7
 requests>=2.32,<3
 python-dotenv>=1.2,<2
 PyYAML>=6.0.3,<7
-openai>=3.69.1,<4
+openai>=3.74.1,<4
 
 # MedSynth imports httpx directly. OpenAI SDK 3 now depends on httpx2.
 httpx>=0.25,<1
