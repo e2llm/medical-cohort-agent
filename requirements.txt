@@ -40,7 +40,7 @@ idna==3.22
     #   requests
 jiter==0.21.0
     # via openai
-openai==3.69.1
+openai==3.74.1
     # via -r requirements.in
 pydantic==2.14.4
     # via openai
@@ -65,9 +65,7 @@ truststore==0.10.5
     #   httpx2
 typing-extensions==4.16.0
     # via
-    #   anyio
     #   elasticsearch
-    #   httpx2
     #   openai
     #   pydantic
     #   pydantic-core
