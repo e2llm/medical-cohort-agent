@@ -48,7 +48,7 @@ pydantic-core==2.50.5
     # via pydantic
 python-dateutil==4.0.0
     # via elasticsearch
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via -r requirements.in
 pyyaml==6.0.5
     # via -r requirements.in
@@ -65,9 +65,7 @@ truststore==0.10.5
     #   httpx2
 typing-extensions==4.16.0
     # via
-    #   anyio
     #   elasticsearch
-    #   httpx2
     #   openai
     #   pydantic
     #   pydantic-core
